@@ -1,11 +1,12 @@
 const WebSocket = require('ws');
 const { queryOne, insert, update } = require('../config/db');
 const { resolveSocketIdentity } = require('./socketAuth');
-const { getAIProvider } = require('../providers');
+const { getAIProvider, resolveLiveCallVoice } = require('../providers');
 const { SarvamProvider } = require('../providers/voice/sarvam');
 const { DeepgramProvider } = require('../providers/voice/deepgram');
 const realtime = require('./realtime');
 const { buildSystemPrompt, loadEmployeeKnowledge } = require('./systemPrompt');
+const { prepareAudioForSTT } = require('./sttAudio');
 
 /**
  * Live call between a browser tab and an AI employee.
@@ -150,7 +151,9 @@ class BrowserCallSession {
     if (this.turnInFlight || mulaw.length < 800) return; // < 100ms of audio
     this.turnInFlight = true;
     try {
-      const wav = mulawToWav(mulaw, 8000);
+      const conditioned = prepareAudioForSTT(mulaw, { encoding: 'mulaw', sampleRate: 8000, targetRate: 16000 });
+      if (conditioned.isSilent || !conditioned.wavBuffer) return;
+
       let userText = '';
       const langCode = this.employee?.language_code || (
         this.employee?.language === 'Hindi' ? 'hi-IN' :
@@ -170,41 +173,29 @@ class BrowserCallSession {
         } else if (this.employee?.livekit_metadata?.custom_keyterms) {
           keyterms = this.employee.livekit_metadata.custom_keyterms;
         }
-      } catch {}
+      } catch { }
 
-      // 1. Primary STT: Deepgram Nova-3 (with custom keyterm recognition)
-      if (this.deepgram.isConfigured()) {
-        try {
-          const dg = await this.deepgram.transcribe(wav, {
-            language: isoLang,
-            model: 'nova-3',
-            keyterms,
-          });
-          userText = (dg.transcript || '').trim();
-        } catch (dgErr) {
-          console.warn('[browserCall] Primary Deepgram STT failed:', dgErr.message);
-        }
-      }
-
-      // 2. Fallback STT: Sarvam Saaras v3
-      if (!userText) {
-        try {
-          const stt = await this.sarvam.transcribe(wav, { language: langCode });
-          userText = (stt.transcript || '').trim();
-        } catch (sttErr) {
-          console.warn('[browserCall] Fallback Sarvam STT failed:', sttErr.message);
-        }
-      }
-
-      // 3. Fallback STT: Groq Whisper
-      if (!userText) {
-        try {
-          const { GroqProvider } = require('../providers/ai/groq');
-          const groq = new GroqProvider();
-          const gRes = await groq.transcribe(wav, { language: isoLang, filename: 'browser_call.wav' });
-          userText = (gRes.text || '').trim();
-        } catch (groqErr) {
-          console.warn('[browserCall] Fallback Groq Whisper STT failed:', groqErr.message);
+      // 1. Primary STT: Sarvam AI (Saaras v4 codemix) — catches low & loud speech clearly
+      try {
+        const stt = await this.sarvam.transcribe(conditioned.wavBuffer, {
+          language: langCode,
+          mode: 'codemix',
+          keyterms,
+        });
+        userText = (stt.transcript || '').trim();
+      } catch (sttErr) {
+        console.warn('[browserCall] Primary Sarvam STT failed:', sttErr.message);
+        if (this.deepgram.isConfigured()) {
+          try {
+            const dg = await this.deepgram.transcribe(conditioned.wavBuffer, {
+              language: isoLang,
+              model: 'nova-3',
+              keyterms,
+            });
+            userText = (dg.transcript || '').trim();
+          } catch (dgErr) {
+            console.warn('[browserCall] Fallback Deepgram STT failed:', dgErr.message);
+          }
         }
       }
 
@@ -259,12 +250,12 @@ Instructions for live conversation (REAL HUMAN ADVISOR):
       let reply = '';
       const stream = typeof this.ai.streamResponse === 'function'
         ? this.ai.streamResponse(this.messages.slice(-8), {
-            systemPrompt: promptToUse,
-            temperature: 0.35,
-            maxTokens: 220,
-            frequencyPenalty: 0.6,
-            presencePenalty: 0.4,
-          })
+          systemPrompt: promptToUse,
+          temperature: 0.35,
+          maxTokens: 220,
+          frequencyPenalty: 0.6,
+          presencePenalty: 0.4,
+        })
         : null;
 
       if (stream) {
@@ -317,14 +308,12 @@ Instructions for live conversation (REAL HUMAN ADVISOR):
    * through Sarvam, so the declared provider has to be respected.
    */
   resolveVoiceProvider() {
-    const { resolveVoiceProvider } = require('../providers');
-    const declared = this.employee?.voice_provider || null;
     try {
-      return resolveVoiceProvider(this.employee?.voice || null, declared);
+      return resolveLiveCallVoice(this.employee || {}).provider;
     } catch (err) {
       console.warn('[browserCall] voice provider resolution failed, falling back:', err.message);
       const { getVoiceProvider } = require('../providers');
-      return getVoiceProvider(declared);
+      return getVoiceProvider('cartesia');
     }
   }
 
@@ -332,22 +321,23 @@ Instructions for live conversation (REAL HUMAN ADVISOR):
   // mic sends, so playback needs no conversion on either side.
   async speak(text) {
     this.send({ type: 'ai_speaking_start', text });
-    const provider = this.resolveVoiceProvider();
+    const resolved = resolveLiveCallVoice(this.employee || {});
+    const provider = resolved.provider;
     const name = provider?.constructor?.name || 'unknown';
-    try {
-      if (typeof provider?.streamSynthesize !== 'function') {
-        throw new Error(`${name} has no streaming synthesis`);
+    const langCode = this.employee?.language_code || (
+      this.employee?.language === 'Hindi' ? 'hi-IN' :
+        this.employee?.language === 'English' ? 'en-IN' :
+          this.employee?.language === 'Tamil' ? 'ta-IN' :
+            this.employee?.language === 'Kannada' ? 'kn-IN' :
+              this.employee?.language === 'Malayalam' ? 'ml-IN' :
+                this.employee?.language === 'Marathi' ? 'mr-IN' : 'te-IN'
+    );
+    const streamVoice = async (ttsProv, vId) => {
+      if (typeof ttsProv?.streamSynthesize !== 'function') {
+        throw new Error(`${ttsProv?.constructor?.name || 'TTS'} has no streaming synthesis`);
       }
-      const langCode = this.employee?.language_code || (
-        this.employee?.language === 'Hindi' ? 'hi-IN' :
-          this.employee?.language === 'English' ? 'en-IN' :
-            this.employee?.language === 'Tamil' ? 'ta-IN' :
-              this.employee?.language === 'Kannada' ? 'kn-IN' :
-                this.employee?.language === 'Malayalam' ? 'ml-IN' :
-                  this.employee?.language === 'Marathi' ? 'mr-IN' : 'te-IN'
-      );
-      const iterator = provider.streamSynthesize(text, {
-        voice: this.employee?.voice || undefined,
+      const iterator = ttsProv.streamSynthesize(text, {
+        voice: vId || undefined,
         language: langCode,
         speed: this.employee?.voice_speed || 1.0,
       });
@@ -355,8 +345,20 @@ Instructions for live conversation (REAL HUMAN ADVISOR):
         if (this.closed) return;
         if (chunk && chunk.length) this.send({ type: 'audio', payload: chunk.toString('base64') });
       }
+    };
+
+    try {
+      await streamVoice(provider, resolved.voice);
     } catch (err) {
-      console.warn(`[browserCall] TTS stream failed via ${name}:`, err.message);
+      console.warn(`[browserCall] Primary TTS stream failed via ${name}:`, err.message);
+      if (resolved.fallback && !this.closed) {
+        try {
+          await streamVoice(resolved.fallback, undefined);
+          return;
+        } catch (fbErr) {
+          console.warn('[browserCall] Fallback TTS stream failed:', fbErr.message);
+        }
+      }
       this.send({ type: 'tts_failed', message: 'Could not synthesize that reply.' });
     } finally {
       this.send({ type: 'ai_speaking_end' });
@@ -395,11 +397,11 @@ Instructions for live conversation (REAL HUMAN ADVISOR):
 
   async analyze() {
     if (!this.dbCallId || this.transcript.length < 2) return;
-    const ai = getAIProvider();
+    const ai = getAIProvider('groq');
     const result = await ai.analyzeCall(this.transcript, this.employee);
     await update(
-      'UPDATE calls SET summary = ?, sentiment = ?, outcome = ? WHERE id = ?',
-      [result.summary || null, result.sentiment || null, result.outcome || null, this.dbCallId]
+      'UPDATE calls SET summary = ?, sentiment = ?, intent = ?, outcome = ?, outcome_confidence = ?, outcome_reason = ?, next_action = ? WHERE id = ?',
+      [result.summary || null, result.sentiment || null, result.intent || null, result.outcome || null, result.outcomeConfidence ?? null, result.outcomeReason || null, result.nextAction || null, this.dbCallId]
     ).catch(() => { });
     realtime.emit(this.org.id, 'call.analyzed', {
       callId: this.callId,

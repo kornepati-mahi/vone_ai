@@ -462,9 +462,36 @@ function getSharedStream() {
 
 class CartesiaProvider {
   constructor() {
-    this.voices = [];
+    // Verified Pure Telugu / Indian fallback catalog so an unset or non-UUID
+    // voice never falls back to undefined or a retired ID.
+    this.voices = [
+      { id: '76961778-5ce4-4aa9-9cdf-66a029d61a8f', name: 'Bhavani - Reassuring Companion', language: 'te-IN', language_code: 'te', gender: 'female', provider: 'cartesia' },
+      { id: '82c2afc8-ebbc-4802-8ccf-036dc0fa1e3b', name: 'Charan - Clear Concierge', language: 'te-IN', language_code: 'te', gender: 'male', provider: 'cartesia' },
+      { id: '062c17da-6ab6-4ecc-9f8a-d2a3dace8003', name: 'Deepthi - Solution Navigator', language: 'te-IN', language_code: 'te', gender: 'female', provider: 'cartesia' },
+      { id: '292708e4-1200-4214-a3b7-f522a88c7284', name: 'Divya - Client Support', language: 'te-IN', language_code: 'te', gender: 'female', provider: 'cartesia' },
+      { id: 'ebecd063-10f4-422e-a8ff-556ce5c4d4e4', name: 'Pavan - Bright Voice', language: 'te-IN', language_code: 'te', gender: 'male', provider: 'cartesia' },
+    ];
     this._cachedVoices = null;
     this._lastVoicesFetch = 0;
+  }
+
+  /**
+   * Pick a verified Cartesia voice UUID when an employee has a missing or
+   * non-UUID stock voice ID so Cartesia speaks naturally in the right gender/language.
+   */
+  static pickDefaultVoice(language = 'te-IN', gender = 'female') {
+    const baseLang = String(language || 'te').toLowerCase().split(/[-_]/)[0];
+    const isMale = String(gender || '').toLowerCase() === 'male';
+    const byLang = {
+      te: isMale ? '82c2afc8-ebbc-4802-8ccf-036dc0fa1e3b' : '76961778-5ce4-4aa9-9cdf-66a029d61a8f',
+      hi: 'cb9c954d-bcaa-43ed-82bf-aeb5e88a3cb5',
+      en: '6ccbfb76-1fc6-48f7-b71d-91ac6298247b',
+      ta: '01d7796d-ac10-4ea3-8df0-3cc04f2d25ff',
+      kn: '4c00ff98-199c-4967-99ae-7b69125edcff',
+      ml: 'b426013c-002b-4e89-8874-8cd20b68373a',
+      mr: '5c32dce6-936a-4892-b131-bafe474afe5f',
+    };
+    return byLang[baseLang] || byLang.te;
   }
 
   /**
@@ -478,7 +505,10 @@ class CartesiaProvider {
       voiceId = voiceId.split(':').pop();
     }
     if (!UUID_RE.test(String(voiceId || ''))) {
-      voiceId = config.providers.cartesia.voiceId || this.voices[0].id;
+      const inferGender = /aditya|ashutosh|rahul|amit|dev|advait|anand|ratan|varun|manan|sumit|kabir|aayan|shubh|tarun|sunny|mani|gokul|vijay|mohit|rehan|soham|rohan|charan|pavan/i.test(String(voiceId || '')) ? 'male' : (opts.gender || 'female');
+      voiceId = config.providers.cartesia.voiceId && UUID_RE.test(config.providers.cartesia.voiceId)
+        ? config.providers.cartesia.voiceId
+        : CartesiaProvider.pickDefaultVoice(opts.language || 'te', inferGender);
     }
 
     const modelId = MODEL_IDS.has(opts.modelId)

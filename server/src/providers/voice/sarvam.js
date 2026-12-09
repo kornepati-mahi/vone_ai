@@ -210,23 +210,203 @@ class SarvamProvider {
       ? audioBufferOrBase64
       : Buffer.from(String(audioBufferOrBase64).replace(/^data:audio\/\w+;base64,/, ''), 'base64');
 
-    const formData = new FormData();
-    const blob = new Blob([buffer], { type: opts.mimeType || 'audio/wav' });
-    formData.append('file', blob, 'audio.wav');
-    formData.append('model', config.providers.sarvam.sttModel || 'saaras:v3');
+    const primaryModel = opts.model || config.providers.sarvam.sttModel || 'saaras:v4';
     const language = normalizeLanguageCode(opts.language);
-    formData.append('language_code', language);
+    const filename = opts.filename || 'audio.wav';
+    const mimeType = opts.mimeType || 'audio/wav';
+    const validKeyterms = Array.isArray(opts.keyterms)
+      ? opts.keyterms.map((k) => String(k || '').trim()).filter((k) => k.length > 0 && k.length <= 64).slice(0, 50)
+      : [];
 
-    const data = await sarvamRequest('/speech-to-text', {
-      method: 'POST',
-      body: formData,
-    });
+    const runAttempt = async (modelToUse) => {
+      const formData = new FormData();
+      formData.append('file', new Blob([buffer], { type: mimeType }), filename);
+      formData.append('model', modelToUse);
+      formData.append('language_code', language);
+      if (/^saaras:(v3|v4)/i.test(modelToUse)) {
+        formData.append('mode', opts.mode || 'codemix');
+      }
+      if (opts.withTimestamps) {
+        formData.append('with_timestamps', 'true');
+      }
+      if (/^saaras:v4/i.test(modelToUse) && validKeyterms.length > 0) {
+        formData.append('keyterms', JSON.stringify(validKeyterms));
+      }
+      return sarvamRequest('/speech-to-text', {
+        method: 'POST',
+        body: formData,
+        retries: opts.retries ?? 1,
+        backoffMs: 300,
+      });
+    };
+
+    let data;
+    let modelUsed = primaryModel;
+    try {
+      data = await runAttempt(primaryModel);
+    } catch (err) {
+      if (primaryModel !== 'saaras:v3') {
+        console.warn(`[sarvam] STT ${primaryModel} failed (${err.message}); retrying with saaras:v3`);
+        modelUsed = 'saaras:v3';
+        data = await runAttempt('saaras:v3');
+      } else {
+        throw err;
+      }
+    }
 
     return {
-      transcript: data.transcript || '',
+      transcript: (data.transcript || '').trim(),
       languageCode: data.language_code || language || 'te-IN',
-      confidence: data.confidence || 0.95,
+      confidence: data.language_probability || data.confidence || 0.95,
+      timestamps: data.timestamps || null,
+      model: modelUsed,
       raw: data,
+    };
+  }
+
+  /**
+   * Transcribe a complete post-call audio recording using Sarvam AI.
+   * Uses fast synchronous /speech-to-text (with timestamps) for short WAV clips (<26s)
+   * when diarization is not required, and Sarvam Batch STT (/speech-to-text/job/v1)
+   * with diarization & timestamps for full/long call recordings.
+   */
+  async transcribeLongAudio(audioBuffer, opts = {}) {
+    if (!config.providers.sarvam.apiKey) {
+      throw new AppError('Sarvam API key not configured', 500, 'SARVAM_NOT_CONFIGURED');
+    }
+    if (!Buffer.isBuffer(audioBuffer) || audioBuffer.length === 0) {
+      return { transcript: '', entries: [], timestamps: null, languageCode: normalizeLanguageCode(opts.language) };
+    }
+
+    const language = normalizeLanguageCode(opts.language);
+    const filename = opts.filename || 'recording.wav';
+    const isWav = filename.toLowerCase().endsWith('.wav') && audioBuffer.length > 44 && audioBuffer.toString('ascii', 0, 4) === 'RIFF';
+    let wavDurationSec = null;
+    if (isWav) {
+      const byteRate = audioBuffer.readUInt32LE(28);
+      if (byteRate > 0) wavDurationSec = (audioBuffer.length - 44) / byteRate;
+    }
+
+    const validKeyterms = Array.isArray(opts.keyterms)
+      ? opts.keyterms.map((k) => String(k || '').trim()).filter((k) => k.length > 0 && k.length <= 64).slice(0, 50)
+      : [];
+
+    // Fast path for short WAV (< 26s) when caller-only track doesn't need multi-speaker diarization
+    if (isWav && wavDurationSec !== null && wavDurationSec <= 26 && !opts.withDiarization) {
+      const res = await this.transcribe(audioBuffer, {
+        language,
+        mode: opts.mode || 'codemix',
+        withTimestamps: true,
+        keyterms: validKeyterms,
+        filename,
+        mimeType: 'audio/wav',
+      });
+      const ts = res.timestamps;
+      const entries = [];
+      if (ts?.words?.length && Array.isArray(ts.start_time_seconds)) {
+        for (let i = 0; i < ts.words.length; i++) {
+          const text = String(ts.words[i] || '').trim();
+          if (!text) continue;
+          entries.push({
+            transcript: text,
+            start_time_seconds: ts.start_time_seconds[i] ?? 0,
+            end_time_seconds: ts.end_time_seconds?.[i] ?? ts.start_time_seconds[i] ?? 0,
+            speaker_id: '0',
+          });
+        }
+      } else if (res.transcript) {
+        entries.push({ transcript: res.transcript, start_time_seconds: 0, end_time_seconds: wavDurationSec, speaker_id: '0' });
+      }
+      return {
+        transcript: res.transcript,
+        entries,
+        timestamps: ts,
+        languageCode: res.languageCode,
+        model: res.model,
+      };
+    }
+
+    // Batch STT pipeline (/speech-to-text/job/v1) for long/mixed recordings
+    const model = opts.model || 'saaras:v4';
+    const jobParams = {
+      model,
+      mode: opts.mode || 'codemix',
+      language_code: language,
+      with_timestamps: true,
+      with_diarization: opts.withDiarization !== false,
+      num_speakers: opts.numSpeakers || 2,
+      ...(validKeyterms.length > 0 ? { keyterms: validKeyterms } : {}),
+    };
+
+    const jobInit = await sarvamRequest('/speech-to-text/job/v1', {
+      method: 'POST',
+      body: { job_parameters: jobParams },
+    });
+    const jobId = jobInit?.job_id;
+    if (!jobId) throw new AppError('Sarvam batch STT did not return job_id', 502, 'SARVAM_BATCH_INIT_FAILED');
+
+    const uploadReq = await sarvamRequest('/speech-to-text/job/v1/upload-files', {
+      method: 'POST',
+      body: { job_id: jobId, files: [filename] },
+    });
+    const uploadUrl = uploadReq?.upload_urls?.[filename]?.file_url || uploadReq?.upload_urls?.[filename];
+    if (!uploadUrl) throw new AppError('Sarvam batch STT did not return upload URL', 502, 'SARVAM_BATCH_UPLOAD_URL_FAILED');
+
+    const isMp3 = filename.toLowerCase().endsWith('.mp3');
+    const putHeaders = {
+      'Content-Type': opts.mimeType || (isMp3 ? 'audio/mpeg' : 'audio/wav'),
+      ...(uploadReq?.storage_container_type === 'Azure' || uploadUrl.includes('blob.core.windows.net')
+        ? { 'x-ms-blob-type': 'BlockBlob' }
+        : {}),
+    };
+    const putRes = await fetch(uploadUrl, { method: 'PUT', headers: putHeaders, body: audioBuffer });
+    if (!putRes.ok) {
+      throw new AppError(`Sarvam batch upload failed (${putRes.status})`, 502, 'SARVAM_BATCH_PUT_FAILED');
+    }
+
+    await sarvamRequest(`/speech-to-text/job/v1/${jobId}/start`, {
+      method: 'POST',
+      body: { job_id: jobId },
+    });
+
+    const timeoutMs = opts.timeoutMs || 55000;
+    const deadline = Date.now() + timeoutMs;
+    let statusRes = null;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1200));
+      statusRes = await sarvamRequest(`/speech-to-text/job/v1/${jobId}/status`, { method: 'GET' });
+      const st = statusRes?.job_state;
+      if (st === 'Completed' || st === 'PartiallyCompleted') break;
+      if (st === 'Failed') {
+        throw new AppError(`Sarvam batch job ${jobId} failed: ${statusRes?.error_message || 'unknown'}`, 502, 'SARVAM_BATCH_FAILED');
+      }
+    }
+
+    if (!statusRes || (statusRes.job_state !== 'Completed' && statusRes.job_state !== 'PartiallyCompleted')) {
+      throw new AppError(`Sarvam batch job ${jobId} timed out`, 504, 'SARVAM_BATCH_TIMEOUT');
+    }
+
+    const outFiles = statusRes?.job_details?.[0]?.outputs?.map((o) => o.file_name).filter(Boolean) || ['0.json'];
+    const dlReq = await sarvamRequest('/speech-to-text/job/v1/download-files', {
+      method: 'POST',
+      body: { job_id: jobId, files: outFiles },
+    });
+    const targetOut = outFiles[0];
+    const dlUrl = dlReq?.download_urls?.[targetOut]?.file_url || dlReq?.download_urls?.[targetOut];
+    if (!dlUrl) throw new AppError('Sarvam batch STT did not return download URL', 502, 'SARVAM_BATCH_DOWNLOAD_FAILED');
+
+    const jsonRes = await fetch(dlUrl);
+    if (!jsonRes.ok) throw new AppError(`Sarvam output download failed (${jsonRes.status})`, 502, 'SARVAM_BATCH_OUTPUT_FETCH_FAILED');
+    const out = await jsonRes.json();
+
+    return {
+      jobId,
+      transcript: (out?.transcript || '').trim(),
+      entries: Array.isArray(out?.diarized_transcript?.entries) ? out.diarized_transcript.entries : [],
+      timestamps: out?.timestamps || null,
+      languageCode: out?.language_code || language,
+      model,
+      raw: out,
     };
   }
 

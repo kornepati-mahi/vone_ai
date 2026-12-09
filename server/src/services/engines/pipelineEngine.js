@@ -1,10 +1,11 @@
 const BaseEngine = require('./baseEngine');
-const { getAIProvider, getVoiceProvider } = require('../../providers');
+const { getAIProvider, getVoiceProvider, resolveLiveCallVoice } = require('../../providers');
 const { SarvamProvider } = require('../../providers/voice/sarvam');
 const { CartesiaProvider } = require('../../providers/voice/cartesia');
 const { DeepgramProvider } = require('../../providers/voice/deepgram');
 const { buildSystemPrompt } = require('../systemPrompt');
 const { mulawToLinear } = require('../callRecording');
+const { prepareAudioForSTT } = require('../sttAudio');
 const { AppError } = require('../../utils/errors');
 
 function echoTextScore(text, haystack) {
@@ -143,6 +144,9 @@ class PipelineEngine extends BaseEngine {
     this.preSpeechBuffer = [];
     this.bargeInBuffer = [];
     this.isUserSpeaking = false;
+    this.pendingAudioChunks = [];
+    this.pendingAudioBytes = 0;
+    this.pendingVoiceFrames = 0;
     this.pendingAudio = null;
     this.isAiSpeaking = false;
     this.isProcessingSpeech = false;
@@ -154,7 +158,7 @@ class PipelineEngine extends BaseEngine {
     this.isClosing = false;
     this.hasGreeted = false;
     this.recentAiSpeech = [];
-    this.noiseFloor = 20;
+    this.noiseFloor = 85;
     this.speechRun = 0;
     this.silenceRun = 0;
     this.activeUtteranceBytes = 0;
@@ -218,7 +222,9 @@ class PipelineEngine extends BaseEngine {
     if (this.session?.finished || this.isClosing || this.isAiSpeaking || this.isUserSpeaking) return;
 
     this.silenceRepromptCount = (this.silenceRepromptCount || 0) + 1;
-    const leadName = (this.lead?.name || '').trim();
+    const rawLeadName = (this.lead?.name || '').trim();
+    const isDummyLead = !rawLeadName || /^(lead|customer|user|optional|client|unknown|test|instant lead)$/i.test(rawLeadName);
+    const leadName = isDummyLead ? '' : rawLeadName;
     const lang = (this.employee?.language_code || 'te').toLowerCase();
     const isTe = !lang.startsWith('en') && !lang.startsWith('hi');
     const isHi = lang.startsWith('hi');
@@ -226,7 +232,7 @@ class PipelineEngine extends BaseEngine {
       isHi ? `${leadName} जी` :
       !isTe ? leadName :
       `${leadName} గారు`
-    ) : (isTe ? 'అండి' : isHi ? 'सर' : 'Sir');
+    ) : (isTe ? 'అండి' : isHi ? 'जी' : 'Sir');
 
     if (this.silenceRepromptCount === 1) {
       const msg = isTe
@@ -270,9 +276,8 @@ class PipelineEngine extends BaseEngine {
   }
 
   resolveVoiceProvider() {
-    const { resolveVoiceProvider } = require('../../providers');
     try {
-      return resolveVoiceProvider(this.employee?.voice || null, this.employee?.voice_provider || null);
+      return resolveLiveCallVoice(this.employee || {}).provider || this.cartesia;
     } catch {
       return this.cartesia;
     }
@@ -430,30 +435,20 @@ class PipelineEngine extends BaseEngine {
     this.diag.mediaChunks++;
     const now = Date.now();
 
-    // 16-bit linear PCM noise floor tracking (analog line hiss ~80-500 RMS)
-    if (rms < 800) {
-      this.noiseFloor = this.noiseFloor === 0
-        ? rms
-        : Math.min(500, Math.max(60, this.noiseFloor * 0.95 + rms * 0.05));
-    }
-
-    const baseFloor = Math.max(60, Math.min(500, this.noiseFloor || 160));
+    const baseFloor = Math.max(40, Math.min(220, this.noiseFloor || 85));
     const isAiPlaying = (this.isAiSpeaking || now < (this.playbackEndTime || 0)) && !this._bargedIn;
 
     if (isAiPlaying) {
-      // Rolling buffer of inbound frames during AI speech (keep last 20 frames = 400ms)
+      // Rolling buffer of inbound frames during AI speech (keep last 30 frames = 600ms)
       if (!this.bargeInBuffer) this.bargeInBuffer = [];
       this.bargeInBuffer.push(chunk);
-      if (this.bargeInBuffer.length > 20) this.bargeInBuffer.shift();
+      if (this.bargeInBuffer.length > 30) this.bargeInBuffer.shift();
 
       const speakElapsed = now - (this.lastSpeakStart || 0);
       const minSpeakElapsed = 150; // allow 150ms echo guard after AI speech begins
 
-      // Realistic speech detection on 16-bit linear PCM telephony:
-      // Phone speech energy is typically 800 - 2200 RMS.
-      // Acoustic echo on handset earpiece rarely exceeds 800 RMS.
-      // Set barge-in threshold to a natural, responsive conversational level:
-      const bargeThreshold = Math.max(900, baseFloor * 2.5);
+      // Responsive barge-in for both normal and softer speakers without echo false triggers
+      const bargeThreshold = Math.min(1100, Math.max(620, baseFloor * 3.0));
       const isLoudSpeech = rms >= bargeThreshold;
       this.speechRun = isLoudSpeech ? (this.speechRun || 0) + 1 : 0;
       const requiredRun = 3; // 3 frames = 60ms of continuous caller voice
@@ -484,18 +479,43 @@ class PipelineEngine extends BaseEngine {
       return;
     }
 
-    const speechThreshold = Math.max(500, baseFloor * 1.8);
-    const isSpeechLike = rms >= speechThreshold;
+    // Hysteresis VAD thresholds:
+    // - Onset threshold (~210-460 RMS) catches soft/low voice callers cleanly.
+    // - Continuation threshold (~140-320 RMS) avoids clipping quiet Telugu word endings.
+    const speechThreshold = Math.min(460, Math.max(210, baseFloor * 2.2));
+    const continueThreshold = Math.min(320, Math.max(140, baseFloor * 1.5));
+    const isSpeechLike = rms >= (this.isUserSpeaking ? continueThreshold : speechThreshold);
     this.speechRun = isSpeechLike ? (this.speechRun || 0) + 1 : 0;
     const sustainedSpeech = this.speechRun >= 2;
+
+    // Adapt ambient noise floor ONLY on quiet non-speech background frames so soft
+    // caller speech never inflates the threshold.
+    if (!this.isUserSpeaking && !isSpeechLike && this.speechRun === 0 && rms < 220) {
+      this.noiseFloor = this.noiseFloor === 0
+        ? rms
+        : Math.min(220, Math.max(40, this.noiseFloor * 0.96 + rms * 0.04));
+    }
+
+    // While Sarvam STT / Groq LLM is mid-turn (before AI starts speaking), queue
+    // any continued caller speech so no follow-up words are ever dropped.
+    if (this.isProcessingSpeech) {
+      if (isSpeechLike || this.pendingAudioChunks.length > 0) {
+        if (this.pendingAudioBytes < 120000) {
+          this.pendingAudioChunks.push(chunk);
+          this.pendingAudioBytes += chunk.length;
+          if (isSpeechLike) this.pendingVoiceFrames++;
+        }
+      }
+      return;
+    }
 
     if (!this.isUserSpeaking) {
       if (!this.preSpeechBuffer) this.preSpeechBuffer = [];
       this.preSpeechBuffer.push(chunk);
-      // Keep 25 frames (~500ms) of pre-speech audio history so initial words are never clipped!
-      if (this.preSpeechBuffer.length > 25) this.preSpeechBuffer.shift();
+      // Keep 30 frames (~600ms) of pre-speech audio history so initial low-voice words are never clipped!
+      if (this.preSpeechBuffer.length > 30) this.preSpeechBuffer.shift();
 
-      if (sustainedSpeech && !this.isProcessingSpeech) {
+      if (sustainedSpeech) {
         this.clearSilenceTimer();
         if (this.exitTimer) {
           clearTimeout(this.exitTimer);
@@ -525,19 +545,17 @@ class PipelineEngine extends BaseEngine {
       const pauseMs = now - (this.lastSpeechTs || now);
       const utteranceMs = now - (this.utteranceStartedAt || now);
 
-      // Ultra-fast conversational endpointing:
-      // 1. Fast completion for short responses (e.g. "Hi", "Hello", "Yes", "హా", "చెప్పండి", "అవును", "సరే"):
-      //    Total utterance <= 1500ms and pause >= 360ms (7 quiet frames) -> instant reply!
-      // 2. Natural sentence completion:
-      //    Total utterance > 1500ms and pause >= 500ms (10 quiet frames) -> cuts 400ms of dead air!
-      // 3. Maximum utterance safety cap: 15s
-      const isShortTurnComplete = (utteranceMs <= 1500) && (pauseMs >= 360 && this.quietFrames >= 7);
-      const isNormalTurnComplete = (utteranceMs > 1500) && (pauseMs >= 500 && this.quietFrames >= 10);
-      const isMaxCap = this.activeUtteranceBytes >= 120000;
+      // Balanced conversational endpointing without cutting callers mid-word:
+      // 1. Short turn (<= 1.5s): 460ms pause (10 quiet frames)
+      // 2. Normal sentence (> 1.5s): 650ms pause (14 quiet frames)
+      // 3. Max cap: 18s (144000 bytes)
+      const isShortTurnComplete = (utteranceMs <= 1500) && (pauseMs >= 460 && this.quietFrames >= 10);
+      const isNormalTurnComplete = (utteranceMs > 1500) && (pauseMs >= 650 && this.quietFrames >= 14);
+      const isMaxCap = this.activeUtteranceBytes >= 144000;
 
-      const isTurnComplete = this.activeUtteranceBytes >= 1200 && (isShortTurnComplete || isNormalTurnComplete || isMaxCap);
+      const isTurnComplete = this.activeUtteranceBytes >= 1100 && (isShortTurnComplete || isNormalTurnComplete || isMaxCap);
 
-      if (isTurnComplete && !this.isProcessingSpeech) {
+      if (isTurnComplete) {
         this.isUserSpeaking = false;
         const voiced = this.voicedFrames || 0;
         this.voicedFrames = 0;
@@ -560,6 +578,23 @@ class PipelineEngine extends BaseEngine {
 
   _finishProcessing() {
     this.isProcessingSpeech = false;
+    if (this.pendingAudioChunks && this.pendingAudioBytes >= 2400 && this.pendingVoiceFrames >= 3 && !this.session?.finished && !this.isAiSpeaking) {
+      const queued = Buffer.concat(this.pendingAudioChunks);
+      this.pendingAudioChunks = [];
+      this.pendingAudioBytes = 0;
+      this.pendingVoiceFrames = 0;
+      this.pendingAudio = null;
+      console.log(`[pipeline] Processing queued caller audio (${queued.length} bytes)`);
+      setImmediate(() => {
+        this.handleSpeechUtterance(queued).catch((err) => {
+          console.warn('[pipeline] Queued utterance failed:', err?.message || err);
+        });
+      });
+      return;
+    }
+    this.pendingAudioChunks = [];
+    this.pendingAudioBytes = 0;
+    this.pendingVoiceFrames = 0;
     this.pendingAudio = null;
   }
 
@@ -584,42 +619,49 @@ class PipelineEngine extends BaseEngine {
     const isoLang = languageCode.split('-')[0];
     const isTe = !languageCode.startsWith('en') && !languageCode.startsWith('hi');
     const isHi = languageCode.startsWith('hi');
-    const wavBuffer = createSimpleWavHeader(fullAudio, 8000, 1, 8);
+    const inEncoding = this.session?.mediaFormat?.encoding || 'mulaw';
+    const inRate = this.session?.mediaFormat?.sampleRate || 8000;
 
-    // For Indian languages (Telugu, Hindi), Sarvam Saaras-v3 is hosted in India and returns in ~250-300ms (vs Deepgram ~1.5s).
-    // Prioritizing Sarvam for Indian languages cuts 1.2+ seconds off every turn!
-    const attempts = isTe || isHi ? [
-      { name: 'sarvam', run: () => this.sarvam.transcribe(wavBuffer, { language: this.employee?.language_code || 'te-IN' }) },
-      ...(this.deepgram.isConfigured() ? [{
-        name: 'deepgram-nova3',
-        run: () => this.deepgram.transcribe(wavBuffer, { language: isoLang, model: 'nova-3' }),
-      }] : []),
-      {
-        name: 'groq-whisper',
-        run: async () => {
-          const { GroqProvider } = require('../../providers/ai/groq');
-          const res = await new GroqProvider().transcribe(wavBuffer, { language: isoLang, filename: 'call.wav', contentType: 'audio/wav' });
-          return { transcript: res.text };
-        },
-      },
-    ] : [
-      ...(this.deepgram.isConfigured() ? [{
-        name: 'deepgram-nova3',
-        run: () => this.deepgram.transcribe(wavBuffer, { language: isoLang, model: 'nova-3' }),
-      }] : []),
-      { name: 'sarvam', run: () => this.sarvam.transcribe(wavBuffer, { language: this.employee?.language_code || 'te-IN' }) },
-    ];
+    // Normalize both low voice and big/loud voice with AGC + soft-limiter + 16kHz PCM upsampling
+    const conditioned = prepareAudioForSTT(fullAudio, {
+      encoding: inEncoding,
+      sampleRate: inRate,
+      targetRate: 16000,
+    });
+    if (conditioned.isSilent || !conditioned.wavBuffer) {
+      this._finishProcessing();
+      return;
+    }
 
-    for (const attempt of attempts) {
-      try {
-        const stt = await attempt.run();
-        userText = (stt.transcript || '').trim();
-        // Trust a successful provider even when it heard nothing. Falling through
-        // to Whisper on an empty result made it hallucinate phrases out of breath
-        // and background noise, so the AI replied when the caller had not spoken.
-        break;
-      } catch (sttErr) {
-        console.warn(`[pipeline] STT ${attempt.name} error: ${sttErr.message}`);
+    let keyterms = [];
+    try {
+      if (Array.isArray(this.employee?.custom_keyterms)) {
+        keyterms = this.employee.custom_keyterms;
+      } else if (typeof this.employee?.custom_keyterms === 'string') {
+        keyterms = JSON.parse(this.employee.custom_keyterms);
+      } else if (this.employee?.livekit_metadata?.custom_keyterms) {
+        keyterms = this.employee.livekit_metadata.custom_keyterms;
+      }
+    } catch {}
+
+    // Primary STT: Sarvam AI (Saaras v4 codemix) — catches Indian/Telugu/English speech
+    // cleanly without using Groq Whisper. Deepgram is kept strictly as API-failure fallback.
+    try {
+      const stt = await this.sarvam.transcribe(conditioned.wavBuffer, {
+        language: this.employee?.language_code || 'te-IN',
+        mode: 'codemix',
+        keyterms,
+      });
+      userText = (stt.transcript || '').trim();
+    } catch (sarvamErr) {
+      console.warn(`[pipeline] Sarvam STT error: ${sarvamErr.message}`);
+      if (this.deepgram.isConfigured()) {
+        try {
+          const dg = await this.deepgram.transcribe(conditioned.wavBuffer, { language: isoLang, model: 'nova-3', keyterms });
+          userText = (dg.transcript || '').trim();
+        } catch (dgErr) {
+          console.warn(`[pipeline] Deepgram fallback STT error: ${dgErr.message}`);
+        }
       }
     }
 
@@ -864,17 +906,15 @@ Rules:
         }
       }
     } finally {
-      this.isProcessingSpeech = false;
-      this.pendingAudio = null;
+      this._finishProcessing();
     }
   }
 
   async speak(text) {
     if (!text || this.session?.finished) return;
-    // Wipe stale inbound audio buffers so old echo never leaks into the next turn
+    // Wipe live turn buffers (but keep pendingAudioChunks untouched so queued speech survives)
     this.audioBuffer = [];
     this.preSpeechBuffer = [];
-    this.pendingAudio = null;
     this.isUserSpeaking = false;
     this.speechRun = 0;
     this.voicedFrames = 0;
@@ -886,10 +926,12 @@ Rules:
     this._bargedIn = false;
 
     let pcmBytes = 0;
-    try {
-      const langCode = this.employee?.language_code || 'te-IN';
-      const iterator = this.resolveVoiceProvider().streamSynthesize(text, {
-        voice: this.employee?.voice || undefined,
+    const langCode = this.employee?.language_code || 'te-IN';
+    const { provider: primaryTts, voice: resolvedVoice, fallback: fallbackTts } = resolveLiveCallVoice(this.employee || {});
+
+    const streamWith = async (ttsProvider, voiceToUse) => {
+      const iterator = ttsProvider.streamSynthesize(text, {
+        voice: voiceToUse || undefined,
         language: langCode,
         speed: this.employee?.voice_speed || 1.0,
       });
@@ -915,8 +957,19 @@ Rules:
         pcmBytes += carry.length;
         this.session.sendAudioFrame(carry);
       }
+    };
+
+    try {
+      await streamWith(primaryTts, resolvedVoice);
     } catch (err) {
-      console.warn('[pipeline] TTS streaming warning:', err.message);
+      console.warn('[pipeline] Primary Cartesia TTS warning:', err.message);
+      if (fallbackTts && !this._bargedIn && !this.session?.finished && pcmBytes === 0) {
+        try {
+          await streamWith(fallbackTts, undefined);
+        } catch (fbErr) {
+          console.warn('[pipeline] Fallback TTS warning:', fbErr.message);
+        }
+      }
     } finally {
       const spokenMs = Math.round(pcmBytes / 8);
       if (text) {
@@ -933,7 +986,6 @@ Rules:
       this.audioBuffer = [];
       this.preSpeechBuffer = [];
       this.bargeInBuffer = [];
-      this.pendingAudio = null;
     }
   }
 

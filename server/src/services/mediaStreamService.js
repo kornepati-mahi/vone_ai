@@ -1,6 +1,6 @@
 const WebSocket = require('ws');
 const { queryOne, insert, update } = require('../config/db');
-const { getAIProvider, getVoiceProvider } = require('../providers');
+const { getAIProvider, getVoiceProvider, resolveLiveCallVoice } = require('../providers');
 const { SarvamProvider } = require('../providers/voice/sarvam');
 const { CartesiaProvider } = require('../providers/voice/cartesia');
 const { DeepgramProvider } = require('../providers/voice/deepgram');
@@ -8,6 +8,8 @@ const realtime = require('./realtime');
 const { AppError } = require('../utils/errors');
 const { calculateCallCost, getVoicePerMinuteRate, debit, getWallet } = require('./credits');
 const { mixTracksToWav, saveRecordingWav, mulawToLinear } = require('./callRecording');
+const { prepareAudioForSTT, buildCustomerTrackWav } = require('./sttAudio');
+const { reconcileFullCallReport } = require('./postCallAnalysisService');
 const { buildSystemPrompt, loadEmployeeKnowledge } = require('./systemPrompt');
 
 // Per-side ceiling on captured mu-law (~25 min of 8 kHz per side).
@@ -875,12 +877,16 @@ class MediaStreamSession {
 
     let userText = '';
     const languageCode = (this.employee?.language_code || 'te').toLowerCase();
-    // Groq's Whisper endpoint expects a bare ISO-639-1 code; a locale such as
-    // "te-IN" is not in its documented language enum.
     const isoLang = languageCode.split('-')[0];
-    // createSimpleWavHeader wraps the mu-law frames in a WAV container with
-    // format tag 7 (mu-law), which Groq's documented file formats accept.
-    const wavBuffer = createSimpleWavHeader(fullAudio, 8000, 1, 8);
+    const conditioned = prepareAudioForSTT(fullAudio, {
+      encoding: this.mediaFormat?.encoding || 'mulaw',
+      sampleRate: this.mediaFormat?.sampleRate || 8000,
+      targetRate: 16000,
+    });
+    if (conditioned.isSilent || !conditioned.wavBuffer) {
+      this._finishProcessing();
+      return;
+    }
 
     let keyterms = [];
     try {
@@ -893,49 +899,27 @@ class MediaStreamSession {
       }
     } catch {}
 
-    // STT pipeline: Deepgram Nova-3 (with domain keyterm boosting) -> Sarvam Saaras v3 -> Groq Whisper
-    const attempts = [
-      ...(this.deepgram.isConfigured() ? [{
-        name: 'deepgram-nova3',
-        run: () => this.deepgram.transcribe(wavBuffer, {
-          language: isoLang,
-          model: 'nova-3',
-          keyterms,
-        }),
-      }] : []),
-      { name: 'sarvam', run: () => this.sarvam.transcribe(wavBuffer, { language: this.employee?.language_code || 'te-IN' }) },
-      {
-        name: 'groq-whisper',
-        run: async () => {
-          const { GroqProvider } = require('../providers/ai/groq');
-          if (!process.env.GROQ_API_KEY) throw new AppError('Groq key not set', 500, 'GROQ_NOT_CONFIGURED');
-          const res = await new GroqProvider().transcribe(wavBuffer, {
+    // Primary STT: Sarvam AI (Saaras v4 codemix), Deepgram only on API failure
+    try {
+      const stt = await this.sarvam.transcribe(conditioned.wavBuffer, {
+        language: this.employee?.language_code || 'te-IN',
+        mode: 'codemix',
+        keyterms,
+      });
+      userText = (stt.transcript || '').trim();
+    } catch (sttErr) {
+      console.warn(`[mediaStream] Sarvam STT unavailable: ${sttErr.message}`);
+      if (this.deepgram.isConfigured()) {
+        try {
+          const dg = await this.deepgram.transcribe(conditioned.wavBuffer, {
             language: isoLang,
-            filename: 'call.wav',
-            contentType: 'audio/wav',
+            model: 'nova-3',
+            keyterms,
           });
-          return { transcript: res.text };
-        },
-      },
-    ];
-
-    for (const attempt of attempts) {
-      try {
-        const stt = await attempt.run();
-        userText = (stt.transcript || '').trim();
-        if (userText) {
-          if (attempt.name !== attempts[0].name) {
-            console.log(`[mediaStream] STT recovered via ${attempt.name}: "${userText.slice(0, 60)}"`);
-          }
-          break;
+          userText = (dg.transcript || '').trim();
+        } catch (dgErr) {
+          console.warn(`[mediaStream] Deepgram fallback STT unavailable: ${dgErr.message}`);
         }
-        // A successful empty result means the captured audio contained no
-        // speech. Asking Whisper again would hallucinate a phrase from noise and
-        // make the AI answer a caller who never spoke.
-        console.log(`[mediaStream] STT ${attempt.name} heard no speech; not asking fallback providers.`);
-        break;
-      } catch (sttErr) {
-        console.warn(`[mediaStream] STT ${attempt.name} unavailable: ${sttErr.message}`);
       }
     }
 
@@ -1176,9 +1160,8 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
    * checks for that before honouring the declared provider.
    */
   resolveVoiceProvider() {
-    const { resolveVoiceProvider } = require('../providers');
     try {
-      return resolveVoiceProvider(this.employee?.voice || null, this.employee?.voice_provider || null);
+      return resolveLiveCallVoice(this.employee || {}).provider || this.cartesia;
     } catch (err) {
       console.warn('[mediaStream] voice provider resolution failed:', err.message);
       return this.cartesia;
@@ -1475,6 +1458,7 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
         console.warn(`[mediaStream] No audio captured for ${this.callId} (both tracks empty); recording skipped.`);
         return null;
       }
+      this.lastMixedWav = mixed.wav;
 
       const url = await saveRecordingWav(this.callId, mixed.wav);
       if (!url) return null;
@@ -1627,6 +1611,21 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
       clearTimeout(this.exitTimer);
       this.exitTimer = null;
     }
+
+    const duration = Math.max(5, Math.round((Date.now() - this.startTime) / 1000));
+    console.log(`[mediaStream] Call ${this.callId} finished. Duration: ${duration}s, Status: ${status}`);
+
+    // Disconnect carrier and socket immediately so PSTN talk-time billing ends right
+    // away before post-call Sarvam Batch STT & Groq report run on the captured buffers.
+    try {
+      this.hangUpAtCarrier(status);
+    } catch (err) {
+      console.warn(`[mediaStream] Carrier hangup failed for ${this.callId}: ${err.message}`);
+    }
+    try {
+      this.ws.close();
+    } catch {}
+
     if (this.engine) {
       try {
         await this.engine.close();
@@ -1634,9 +1633,6 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
         console.warn(`[mediaStream] Engine close warning: ${err.message}`);
       }
     }
-
-    const duration = Math.max(5, Math.round((Date.now() - this.startTime) / 1000));
-    console.log(`[mediaStream] Call ${this.callId} finished. Duration: ${duration}s, Status: ${status}`);
 
     try {
       if (this.callDbId) {
@@ -1649,11 +1645,7 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
           console.warn('[mediaStream] calculateCallCost safe fallback:', cErr.message);
         }
 
-        // The transcript lives only in memory until here, so it is persisted BEFORE
-        // the row is marked complete and debited. The previous order committed
-        // "completed" first and wrote the lines afterwards, which meant a crash
-        // in between left a billed call with a permanently empty transcript.
-        // The insert is guarded per line so one bad row cannot lose the rest.
+        // Persist live transcript first so UI has immediate access even while post-call batch verification runs
         let savedLines = 0;
         for (const item of this.transcript) {
           try {
@@ -1682,50 +1674,30 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
           realtime.emit(this.orgId, 'credits.updated', { balance: (await getWallet(this.orgId)).balance });
         }
 
-        // Score the call. This was missing entirely, and it is why the employee
-        // Overview showed zeros after a real call: finishCall() wrote duration,
-        // status and credits but never outcome/summary/sentiment/intent, so a
-        // completed, billed call left calls.outcome NULL. Every downstream number
-        // is derived from that column - Outcome breakdown, Qualified, Hot leads,
-        // conversion - so the whole dashboard read as if nothing had happened.
-        const callRow = await queryOne('SELECT * FROM calls WHERE id = ?', [this.callDbId]);
-        const analysis = await this.analyzeCompletedCall(callRow, duration, status);
-
-        // Reconcile campaign lead if part of a campaign
-        if (callRow?.campaign_id && callRow?.lead_id) {
-          try {
-            const completed = status === 'completed';
-            const leadStatus = completed ? 'contacted' : status === 'busy' ? 'busy' : status === 'no_answer' ? 'no_answer' : 'failed';
-            const effOutcome = analysis?.outcome || (completed ? 'completed' : status);
-            const res = await update(
-              `UPDATE campaign_leads
-                  SET status = ?, called_at = COALESCE(called_at, NOW()), last_error = ?
-                WHERE campaign_id = ? AND lead_id = ? AND status IN ("calling", "pending", "queued")`,
-              [leadStatus, completed ? null : status, callRow.campaign_id, callRow.lead_id]
-            );
-            if (res.changedRows) {
-              await update(
-                `UPDATE campaigns
-                    SET ${completed ? 'completed_leads' : 'failed_leads'} = ${completed ? 'completed_leads' : 'failed_leads'} + 1
-                  WHERE id = ?`,
-                [callRow.campaign_id]
-              );
-            }
-            await update(
-              `UPDATE leads
-                  SET status = ?, outcome = COALESCE(?, outcome), last_call_id = COALESCE(last_call_id, ?)
-                WHERE id = ?`,
-              [leadStatus, effOutcome, this.callDbId, callRow.lead_id]
-            ).catch(() => {});
-          } catch (campErr) {
-            console.warn('[mediaStream] Campaign lead settle error:', campErr.message);
-          }
-        }
-
-        // Persist the mixed call recording. Without this the call has no audio at
-        // all, because <Stream> gives us no carrier-side recording to point at.
-        // A carrier-supplied URL (Twilio/VoBiz) always wins over our own capture.
+        // Persist mixed call recording first so the full audio URL exists & can be fetched immediately
         const recUrl = await this.persistRecording(duration);
+
+        // Build normalized 16kHz caller audio track so Sarvam verifies & recovers any low/loud words
+        const customerTrack = status === 'completed' ? buildCustomerTrackWav(this.recCustomer) : null;
+
+        const callRow = await queryOne('SELECT * FROM calls WHERE id = ?', [this.callDbId]);
+        const analysis = await reconcileFullCallReport({
+          callDbId: this.callDbId,
+          callId: this.callId,
+          organizationId: this.orgId,
+          employee: this.employee,
+          customerTrackWav: customerTrack?.wavBuffer || null,
+          mixedWav: this.lastMixedWav || null,
+          recordingUrl: recUrl || callRow?.recording_url || null,
+          duration,
+          liveTranscript: this.transcript,
+          leadId: callRow?.lead_id || null,
+          campaignId: callRow?.campaign_id || null,
+          employeeId: callRow?.employee_id || this.employeeId,
+          status,
+        });
+
+        const finalTranscript = analysis?.transcript || this.transcript;
 
         // Notify dashboard / UI in realtime that the call is completed
         realtime.emit(this.orgId, 'call.completed', {
@@ -1739,7 +1711,7 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
           recordingUrl: recUrl || callRow?.recording_url,
         });
 
-        // Trigger post-call automations (WhatsApp follow-up & summary email)
+        // Trigger post-call automations (WhatsApp follow-up & summary email) with the final Groq report
         const { sendFollowUp } = require('./whatsappService');
         const { sendCallSummaryEmail } = require('./mail');
 
@@ -1747,9 +1719,6 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
           sendFollowUp({
             to: callRow.phone_number,
             employeeName: this.employee?.name || 'Charan',
-            // Was hardcoded to 'interested' regardless of what was actually said,
-            // so every lead got an "interested" follow-up. Use the real verdict,
-            // and never send an interested follow-up for a call that was not.
             outcome: analysis?.outcome || status,
             summary:
               analysis?.summary ||
@@ -1761,23 +1730,13 @@ ${leadPurpose ? `- Focus the conversation directly on their inquiry: "${leadPurp
         sendCallSummaryEmail({
           callId: this.callId,
           duration,
-          transcript: this.transcript,
+          transcript: finalTranscript,
           employeeName: this.employee?.name || 'Charan',
         }).catch(() => {});
       }
     } catch (err) {
       console.error('[mediaStream] Finish call error:', err.message);
     }
-
-    try {
-      this.hangUpAtCarrier(status);
-    } catch (err) {
-      console.warn(`[mediaStream] Carrier hangup failed for ${this.callId}: ${err.message}`);
-    }
-
-    try {
-      this.ws.close();
-    } catch {}
   }
 
   /**

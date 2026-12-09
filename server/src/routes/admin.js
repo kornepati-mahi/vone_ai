@@ -499,7 +499,7 @@ router.get('/providers/live-status', asyncHandler(async (_req, res) => {
           latencyMs: Date.now() - t0,
           model: config.providers.cartesia.model || 'sonic-3.6',
           apiVersion: '2026-08-14',
-          clonedTeluguVoiceId: config.providers.cartesia.voiceId || 'ca5e2caa-ba47-4096-91dd-dafc99d9086f',
+          clonedTeluguVoiceId: config.providers.cartesia.voiceId || '76961778-5ce4-4aa9-9cdf-66a029d61a8f',
           availableVoices: data.length,
           hasMore: body?.has_more === true,
           plan: 'Developer Pro',

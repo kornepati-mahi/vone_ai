@@ -4,6 +4,7 @@ const { asyncHandler, safeJson } = require('../utils/helpers');
 const { AppError } = require('../utils/errors');
 const { requireOrg } = require('../middleware/auth');
 const { startInstantCall } = require('../services/callService');
+const { reconcileFullCallReport } = require('../services/postCallAnalysisService');
 const realtime = require('../services/realtime');
 const { audit } = require('../services/activity');
 
@@ -134,6 +135,36 @@ router.get('/:id/transcript', asyncHandler(async (req, res) => {
   if (!call) throw new AppError('Call not found', 404, 'NOT_FOUND');
   const transcript = await query('SELECT * FROM call_transcripts WHERE call_id = ? ORDER BY ts ASC', [call.id]);
   res.json({ success: true, call_id: call.call_id, transcript });
+}));
+
+/**
+ * Fetch the stored call recording, transcribe the full audio with Sarvam AI
+ * (saaras:v4 codemix), and run Groq AI post-call analysis to produce a full report.
+ */
+router.post('/:id/reanalyze', asyncHandler(async (req, res) => {
+  const param = req.params.id;
+  const call = await queryOne(
+    'SELECT * FROM calls WHERE (call_id = ? OR id = ?) AND organization_id = ?',
+    [param, parseInt(param, 10) || -1, req.user.organization_id]
+  );
+  if (!call) throw new AppError('Call not found', 404, 'NOT_FOUND');
+
+  const recordings = await query('SELECT * FROM call_recordings WHERE call_id = ? ORDER BY id DESC', [call.id]);
+  const recUrl = call.recording_url || recordings?.[0]?.url || null;
+  const report = await reconcileFullCallReport({
+    callDbId: call.id,
+    callId: call.call_id,
+    organizationId: req.user.organization_id,
+    recordingUrl: recUrl,
+    duration: call.duration || 0,
+    leadId: call.lead_id,
+    campaignId: call.campaign_id,
+    employeeId: call.employee_id,
+    status: call.status === 'completed' ? 'completed' : 'completed',
+    force: true,
+  });
+  const updated = await queryOne('SELECT * FROM calls WHERE id = ?', [call.id]);
+  res.json({ success: true, call: updated, report });
 }));
 
 router.post('/:id/hangup', asyncHandler(async (req, res) => {

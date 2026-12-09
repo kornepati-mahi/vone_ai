@@ -11,6 +11,7 @@ const { asyncHandler } = require('../utils/helpers');
 const { AppError } = require('../utils/errors');
 const { requireOrg } = require('../middleware/auth');
 const { recordingFilePath } = require('../services/callRecording');
+const { reconcileFullCallReport } = require('../services/postCallAnalysisService');
 const { audit } = require('../services/activity');
 
 const router = express.Router();
@@ -310,6 +311,35 @@ router.delete('/:id', asyncHandler(async (req, res) => {
 
   if (audit) await audit(req, 'conversation.delete', 'call', call.call_id).catch(() => {});
   res.json({ success: true, message: 'Conversation deleted' });
+}));
+
+/**
+ * Re-fetch recording from voice/recording storage, run Sarvam full-call STT,
+ * and generate a fresh Groq analysis report for this conversation.
+ */
+router.post('/:id/reanalyze', asyncHandler(async (req, res) => {
+  const param = req.params.id;
+  const call = await queryOne(
+    'SELECT * FROM calls WHERE (call_id = ? OR id = ?) AND organization_id = ?',
+    [param, parseInt(param, 10) || -1, req.user.organization_id]
+  );
+  if (!call) throw new AppError('Conversation not found', 404, 'NOT_FOUND');
+
+  const recordings = await query('SELECT * FROM call_recordings WHERE call_id = ? ORDER BY id DESC', [call.id]);
+  const recUrl = call.recording_url || recordings?.[0]?.url || null;
+  const report = await reconcileFullCallReport({
+    callDbId: call.id,
+    callId: call.call_id,
+    organizationId: req.user.organization_id,
+    recordingUrl: recUrl,
+    duration: call.duration || 0,
+    leadId: call.lead_id,
+    campaignId: call.campaign_id,
+    employeeId: call.employee_id,
+    status: 'completed',
+    force: true,
+  });
+  res.json({ success: true, report });
 }));
 
 module.exports = router;

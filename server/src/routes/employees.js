@@ -597,7 +597,7 @@ Keep your response brief (maximum 2 sentences) and conversational in ${language}
 When you have collected enough information, congratulate them and suggest clicking 'Build Employee'.`;
 
   try {
-    const ai = getAIProvider('llm');
+    const ai = getAIProvider('groq');
     const { text } = await ai.generateResponse(messages, { systemPrompt: sys, temperature: 0.6, maxTokens: 150 });
     return res.json({ success: true, reply: text });
   } catch {

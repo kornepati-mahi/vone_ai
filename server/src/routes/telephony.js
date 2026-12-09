@@ -485,53 +485,18 @@ router.post('/webhook', express.urlencoded({ extended: true }), asyncHandler(asy
     if (normalizedStatus === 'completed') {
       setImmediate(async () => {
         try {
-          const { getAIProvider } = require('../providers');
-          const ai = getAIProvider();
-          const employee = call.employee_id
-            ? await queryOne('SELECT * FROM ai_employees WHERE id = ?', [call.employee_id])
-            : null;
-
-          // Load real transcripts saved during the gather session
-          const transcriptRows = await query(
-            'SELECT speaker, text FROM call_transcripts WHERE call_id = ? ORDER BY ts ASC',
-            [call.id]
-          );
-
-          if (transcriptRows.length >= 2) {
-            const analysis = await ai.analyzeCall(transcriptRows, employee);
-
-            await update(
-              `UPDATE calls SET sentiment=?, intent=?, summary=?, outcome=?, outcome_confidence=?, outcome_reason=?, next_action=? WHERE id=?`,
-              [
-                analysis.sentiment || null,
-                analysis.intent || null,
-                analysis.summary || null,
-                analysis.outcome || null,
-                analysis.outcomeConfidence || null,
-                analysis.outcomeReason || null,
-                analysis.nextAction || null,
-                call.id,
-              ]
-            );
-
-            // Save outcome record
-            await insert(
-              'INSERT INTO call_outcomes (call_id, outcome, confidence, reason, next_action) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE outcome=VALUES(outcome), confidence=VALUES(confidence), reason=VALUES(reason), next_action=VALUES(next_action)',
-              [call.id, analysis.outcome || 'unknown', analysis.outcomeConfidence || 0, analysis.outcomeReason || null, analysis.nextAction || null]
-            );
-
-            realtime.emit(orgId, 'call.analyzed', {
-              callId: call.call_id,
-              callDbId: call.id,
-              sentiment: analysis.sentiment,
-              intent: analysis.intent,
-              outcome: analysis.outcome,
-              summary: analysis.summary,
-            });
-            console.log(`[webhook] Post-call analysis done for ${call.call_id}: ${analysis.outcome} (${analysis.sentiment})`);
-          } else {
-            console.log(`[webhook] Skipping analysis for ${call.call_id}: only ${transcriptRows.length} transcript lines`);
-          }
+          const { reconcileFullCallReport } = require('../services/postCallAnalysisService');
+          await reconcileFullCallReport({
+            callDbId: call.id,
+            callId: call.call_id,
+            organizationId: orgId,
+            recordingUrl: recordingUrl || call.recording_url || null,
+            duration: updates.duration ?? duration,
+            leadId: call.lead_id,
+            campaignId: call.campaign_id,
+            employeeId: call.employee_id,
+            status: 'completed',
+          });
         } catch (analyzeErr) {
           console.warn('[webhook] Post-call analysis failed:', analyzeErr.message);
         }
@@ -1248,6 +1213,9 @@ router.post('/recording-callback', express.urlencoded({ extended: true }), expre
   // Background mirror to InsForge persistent storage so audio never expires and is publicly playable
   (async () => {
     try {
+      let downloadedBuf = null;
+      let storedUrl = carrierUrl;
+
       if (/vobiz\.ai/i.test(carrierUrl) && process.env.VOBIZ_AUTH_ID && process.env.VOBIZ_AUTH_TOKEN) {
         const parsed = new URL(carrierUrl);
         const https = require('https');
@@ -1269,24 +1237,49 @@ router.post('/recording-callback', express.urlencoded({ extended: true }), expre
             res.on('error', reject);
           }).on('error', reject);
         });
-        const buf = Buffer.concat(chunks);
-        if (buf.length > 0) {
+        downloadedBuf = Buffer.concat(chunks);
+        if (downloadedBuf.length > 0) {
           const { getInsforge } = require('../config/insforge');
           const insforge = await getInsforge();
           if (insforge) {
             const fileName = `${call.call_id}_vobiz.mp3`;
-            const blob = new Blob([buf], { type: 'audio/mpeg' });
+            const blob = new Blob([downloadedBuf], { type: 'audio/mpeg' });
             const uploadRes = await insforge.storage.from('recordings').upload(fileName, blob);
             if (uploadRes?.data?.url) {
-              await update('UPDATE calls SET recording_url = ? WHERE id = ?', [uploadRes.data.url, call.id]);
-              await recordCallRecording(call.id, uploadRes.data.url, durSec);
-              console.log(`[recording] Mirrored VoBiz audio to InsForge storage for call ${call.id}: ${uploadRes.data.url}`);
+              storedUrl = uploadRes.data.url;
+              await update('UPDATE calls SET recording_url = ? WHERE id = ?', [storedUrl, call.id]);
+              await recordCallRecording(call.id, storedUrl, durSec);
+              console.log(`[recording] Mirrored VoBiz audio to InsForge storage for call ${call.id}: ${storedUrl}`);
             }
           }
         }
       }
+
+      const existingReport = await queryOne(
+        "SELECT id FROM call_events WHERE call_id = ? AND event_type = 'call.sarvam_groq_report' LIMIT 1",
+        [call.id]
+      ).catch(() => null);
+      const freshCall = await queryOne('SELECT summary, outcome FROM calls WHERE id = ?', [call.id]).catch(() => null);
+      const needsReconcile = !existingReport && (!freshCall?.summary || !freshCall?.outcome || process.env.ALWAYS_SARVAM_CALLBACK_RECONCILE === 'true');
+
+      if (needsReconcile && (downloadedBuf?.length > 1000 || storedUrl)) {
+        const { reconcileFullCallReport } = require('../services/postCallAnalysisService');
+        await reconcileFullCallReport({
+          callDbId: call.id,
+          callId: call.call_id,
+          organizationId: call.organization_id,
+          audioBuffer: downloadedBuf?.length > 1000 ? downloadedBuf : null,
+          audioFilename: 'vobiz_recording.mp3',
+          recordingUrl: storedUrl,
+          duration: durSec || call.duration || 0,
+          leadId: call.lead_id,
+          campaignId: call.campaign_id,
+          employeeId: call.employee_id,
+          status: 'completed',
+        });
+      }
     } catch (mirrorErr) {
-      console.warn('[recording] Background InsForge mirror failed (carrier URL remains active):', mirrorErr.message);
+      console.warn('[recording] Background InsForge mirror / post-call analysis failed:', mirrorErr.message);
     }
   })();
 }));

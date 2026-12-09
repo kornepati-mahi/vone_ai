@@ -223,7 +223,7 @@ async function executeCall({ org, employee, phoneNumber, from, direction = 'outb
       try {
         const syn = await voice.synthesize(aiReplyText, {
           language: employee.language_code || 'te',
-          voice: employee.voice || 'ca5e2caa-ba47-4096-91dd-dafc99d9086f',
+          voice: employee.voice || '76961778-5ce4-4aa9-9cdf-66a029d61a8f',
           speed: employee.voice_speed || 1.0,
           pitch: employee.voice_pitch || 1.0,
           stability: employee.voice_stability || 0.7,

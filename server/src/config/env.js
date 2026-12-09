@@ -18,12 +18,14 @@ const SARVAM_STT_MODELS = new Set([
   'saarika:flash',
 ]);
 
-// Older names that are safe to map onto a currently accepted model.
+// Older names that are safe to map onto the latest Saaras v4 model.
 const SARVAM_STT_ALIASES = {
-  'saaras': 'saaras:v3',
-  'saaras:v1': 'saaras:v3',
-  'saaras:v2': 'saaras:v3',
-  'saarika': 'saarika:v2.5',
+  'saaras': 'saaras:v4',
+  'saaras:v1': 'saaras:v4',
+  'saaras:v2': 'saaras:v4',
+  'saarika': 'saaras:v4',
+  'saarika:v1': 'saaras:v4',
+  'saarika:v2': 'saaras:v4',
 };
 
 function resolveSarvamSttModel() {
@@ -33,9 +35,9 @@ function resolveSarvamSttModel() {
   const normalized = SARVAM_STT_ALIASES[raw.toLowerCase()] || raw.toLowerCase();
   if (normalized && SARVAM_STT_MODELS.has(normalized)) return normalized;
   if (raw) {
-    console.warn(`[config] SARVAM_STT_MODEL="${raw}" is not a valid Sarvam STT model; using saaras:v3 instead.`);
+    console.warn(`[config] SARVAM_STT_MODEL="${raw}" is not a valid Sarvam STT model; using saaras:v4 instead.`);
   }
-  return 'saaras:v3';
+  return 'saaras:v4';
 }
 
 module.exports = {
@@ -85,7 +87,7 @@ module.exports = {
     cartesia: {
       apiKey: process.env.CARTESIA_API_KEY || '',
       model: process.env.CARTESIA_MODEL || 'sonic-3.6',
-      voiceId: process.env.CARTESIA_VOICE_ID || 'ca5e2caa-ba47-4096-91dd-dafc99d9086f',
+      voiceId: process.env.CARTESIA_VOICE_ID || '76961778-5ce4-4aa9-9cdf-66a029d61a8f',
     },
     ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
     deepgram: {

@@ -320,30 +320,10 @@ class GroqProvider {
         );
       }
     } catch (err) {
-      const geminiKey = process.env.GEMINI_API_KEY || config.providers?.gemini?.apiKey;
-      if (geminiKey) {
-        console.warn(`[groq] Groq network failed (${err.message}); falling back to Gemini.`);
-        try {
-          const { GeminiProvider } = require('./gemini');
-          return await new GeminiProvider().generateResponse(messages, opts);
-        } catch (gErr) {
-          console.warn(`[groq] Gemini fallback error: ${gErr.message}`);
-        }
-      }
       throw new AppError(`Groq request failed: ${err.message}`, 502, 'GROQ_NETWORK_ERROR');
     }
 
     if (!res.ok) {
-      const geminiKey = process.env.GEMINI_API_KEY || config.providers?.gemini?.apiKey;
-      if (geminiKey) {
-        console.warn(`[groq] Groq error ${res.status}; falling back to Gemini.`);
-        try {
-          const { GeminiProvider } = require('./gemini');
-          return await new GeminiProvider().generateResponse(messages, opts);
-        } catch (gErr) {
-          console.warn(`[groq] Gemini fallback error: ${gErr.message}`);
-        }
-      }
       const body = await res.json().catch(() => null);
       const err = toAppError(res.status, body);
       throw Object.assign(err, { rateLimit: GroqProvider.readRateLimit(res) });
@@ -352,7 +332,7 @@ class GroqProvider {
     const data = await res.json();
     const choice = data.choices?.[0];
     const raw = choice?.message?.content?.trim() || '';
-    const text = raw.replace(/[*_#]/g, '').trim();
+    const text = opts.responseFormat ? raw : raw.replace(/[*_#]/g, '').trim();
     const latencyMs = Date.now() - t0;
     const finishReason = choice?.finish_reason || null;
     const modelUsed = data.model || chatBody.model;
@@ -410,32 +390,10 @@ class GroqProvider {
         );
       }
     } catch (err) {
-      const geminiKey = process.env.GEMINI_API_KEY || config.providers?.gemini?.apiKey;
-      if (geminiKey) {
-        console.warn(`[groq] Groq stream network failed (${err.message}); falling back to Gemini.`);
-        try {
-          const { GeminiProvider } = require('./gemini');
-          yield* new GeminiProvider().streamResponse(messages, opts);
-          return;
-        } catch (gErr) {
-          console.warn(`[groq] Gemini stream fallback error: ${gErr.message}`);
-        }
-      }
       throw new AppError(`Groq request failed: ${err.message}`, 502, 'GROQ_NETWORK_ERROR');
     }
 
     if (!res.ok || !res.body) {
-      const geminiKey = process.env.GEMINI_API_KEY || config.providers?.gemini?.apiKey;
-      if (geminiKey) {
-        console.warn(`[groq] Groq stream error ${res.status}; falling back to Gemini.`);
-        try {
-          const { GeminiProvider } = require('./gemini');
-          yield* new GeminiProvider().streamResponse(messages, opts);
-          return;
-        } catch (gErr) {
-          console.warn(`[groq] Gemini stream fallback error: ${gErr.message}`);
-        }
-      }
       const errBody = res.body ? await res.json().catch(() => null) : null;
       const err = toAppError(res.status, errBody);
       throw Object.assign(err, { rateLimit: GroqProvider.readRateLimit(res) });
@@ -510,11 +468,16 @@ class GroqProvider {
    * set and requires every field to be required with additionalProperties
    * false; the fallback is json_object when the configured model cannot do it.
    */
-  async analyzeCall(transcriptLines = [], employee = null) {
+  async analyzeCall(transcriptLines = [], employee = null, meta = {}) {
     const rows = (transcriptLines || []).filter((l) => l && (l.text || typeof l === 'string'));
     const transcript = rows
       .map((l) => `${l.speaker === 'ai' ? (employee?.name || 'AI') : 'Customer'}: ${l.text || l}`)
       .join('\n');
+    const contextHeader = [
+      employee?.name ? `AI Agent: ${employee.name}${employee.role ? ` (${employee.role})` : ''}` : null,
+      meta?.duration ? `Call Duration: ${meta.duration}s` : null,
+      meta?.fullTranscriptText ? `Full Verified Audio Transcript:\n${meta.fullTranscriptText}` : null,
+    ].filter(Boolean).join('\n');
 
     const schema = {
       name: 'call_analysis',
@@ -545,8 +508,20 @@ class GroqProvider {
       },
     };
 
-    const systemPrompt = `You are a telephony call analytics engine. Analyze this conversation between an AI employee and customer.
-Classify sentiment, customer intent, lead outcome, confidence score (0.0 to 1.0), reason, objections raised, and a concrete next action.`;
+    const systemPrompt = `You are a telephony call analytics engine analyzing an Indian (Telugu / Hindi / English / codemix) business call between an AI employee and a customer.
+Analyze the complete Sarvam-transcribed conversation and produce an accurate, clear business report:
+- summary: 2-3 clear sentences in English summarizing what happened, what the customer specifically asked or shared, and the final result.
+- sentiment: positive | neutral | negative
+- intent: concise snake_case customer intent (e.g. course_enquiry, demo_booking, pricing_enquiry, callback_requested, not_interested, wrong_number, busy_now)
+- outcome: classify strictly as one of: interested, not_interested, follow_up, callback, converted, dnd, wrong_number, no_answer, busy, failed
+- outcomeConfidence: 0.0 to 1.0
+- outcomeReason: concise factual reason grounded in what the customer actually said
+- nextAction: specific actionable follow-up step for the sales/operations team
+- objections: array of short objection labels raised by the customer (empty array if none)`;
+
+    const userContent = contextHeader
+      ? `${contextHeader}\n\nSpeaker-by-Speaker Transcript:\n${transcript}`
+      : `Call Transcript:\n${transcript}`;
 
     const base = { model: this.model, temperature: 0.1 };
     const strict = STRICT_STRUCTURED_OUTPUT_MODELS.has(this.model);
@@ -555,19 +530,19 @@ Classify sentiment, customer intent, lead outcome, confidence score (0.0 to 1.0)
     if (strict) {
       parsed = await this.#structured([
         { role: 'system', content: systemPrompt },
-        { role: 'user', content: `Call Transcript:\n${transcript}` },
-      ], { ...base, maxTokens: 500, responseFormat: { type: 'json_schema', json_schema: schema } });
+        { role: 'user', content: userContent },
+      ], { ...base, maxTokens: 650, responseFormat: { type: 'json_schema', json_schema: schema } });
     }
 
     if (!parsed) {
       // json_object is the documented fallback, but the model will not produce
       // JSON unless told to, so the instruction stays in the prompt.
       const text = await this.generateResponse(
-        [{ role: 'user', content: `Call Transcript:\n${transcript}` }],
+        [{ role: 'user', content: userContent }],
         {
           ...base,
           systemPrompt: `${systemPrompt}\nRespond ONLY with a JSON object using keys: summary, sentiment, intent, outcome, outcomeConfidence, outcomeReason, nextAction, objections.`,
-          maxTokens: 500,
+          maxTokens: 650,
           responseFormat: { type: 'json_object' },
         }
       ).then((r) => r.text);

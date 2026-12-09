@@ -18,12 +18,15 @@ const { MockPaymentProvider } = require('./payment/mock');
 let cache = {};
 
 function getSTTProvider(name = null) {
-  const chosen = name || (config.providers.deepgram.apiKey ? 'deepgram' : (config.providers.sarvam.apiKey ? 'sarvam' : 'mock'));
+  // Primary STT: Sarvam AI (Saaras v4 / v3) for Indian + codemix speech accuracy
+  const chosen = name || (config.providers.sarvam.apiKey ? 'sarvam' : (config.providers.deepgram.apiKey ? 'deepgram' : 'mock'));
   const cacheKey = `stt_${chosen}`;
   if (!cache[cacheKey]) {
-    if (chosen === 'deepgram' && config.providers.deepgram.apiKey) {
+    if (chosen === 'sarvam' && config.providers.sarvam.apiKey) {
+      cache[cacheKey] = new SarvamProvider();
+    } else if (chosen === 'deepgram' && config.providers.deepgram.apiKey) {
       cache[cacheKey] = new DeepgramProvider();
-    } else if (chosen === 'sarvam' && config.providers.sarvam.apiKey) {
+    } else if (config.providers.sarvam.apiKey) {
       cache[cacheKey] = new SarvamProvider();
     } else if (config.providers.deepgram.apiKey) {
       cache[cacheKey] = new DeepgramProvider();
@@ -56,18 +59,19 @@ function getTelephonyProvider(name = null) {
 }
 
 function getVoiceProvider(name = null) {
-  const key = name || (config.providers.sarvam.apiKey ? 'sarvam' : (config.providers.cartesia.apiKey ? 'cartesia' : 'mock'));
+  // Primary TTS: Cartesia Sonic 3.6 for natural human-like conversation audio
+  const key = name || (config.providers.cartesia.apiKey ? 'cartesia' : (config.providers.sarvam.apiKey ? 'sarvam' : 'mock'));
   if (!cache[key]) {
     if (config.mockMode && key !== 'sarvam' && key !== 'cartesia') {
       cache[key] = new MockVoiceProvider();
-    } else if (key === 'sarvam' && config.providers.sarvam.apiKey) {
-      cache[key] = new SarvamProvider();
     } else if (key === 'cartesia' && config.providers.cartesia.apiKey) {
       cache[key] = new CartesiaProvider();
-    } else if (config.providers.sarvam.apiKey) {
+    } else if (key === 'sarvam' && config.providers.sarvam.apiKey) {
       cache[key] = new SarvamProvider();
     } else if (config.providers.cartesia.apiKey) {
       cache[key] = new CartesiaProvider();
+    } else if (config.providers.sarvam.apiKey) {
+      cache[key] = new SarvamProvider();
     } else {
       cache[key] = new MockVoiceProvider();
     }
@@ -76,11 +80,12 @@ function getVoiceProvider(name = null) {
 }
 
 function getAIProvider(preferred = null) {
-  if (preferred === 'gemini' || (!preferred && !process.env.GROQ_API_KEY && (process.env.GEMINI_API_KEY || config.providers?.gemini?.apiKey))) {
-    if (!cache.gemini) cache.gemini = new GeminiProvider();
-    return cache.gemini;
+  if (preferred === 'mock') {
+    if (!cache.mockAi) cache.mockAi = new MockAIProvider();
+    return cache.mockAi;
   }
-  if (preferred === 'groq' || (!preferred && (process.env.GROQ_API_KEY || config.providers.llm.baseUrl?.includes('groq')))) {
+  // Groq API key ONLY is used as the primary LLM brain for conversation & reporting
+  if (process.env.GROQ_API_KEY || config.providers.llm.baseUrl?.includes('groq') || preferred === 'groq') {
     if (!cache.groq) cache.groq = new GroqProvider();
     return cache.groq;
   }
@@ -114,24 +119,51 @@ function getPaymentProvider() {
  */
 function resolveVoiceProvider(voiceId, declaredProvider = null) {
   const { isClonedVoiceId } = require('./voice/sarvam');
-  
-  // If employee explicitly declared a provider, use it
-  if (declaredProvider) return getVoiceProvider(declaredProvider);
-  
-  // If voice ID is Sarvam cloned format, must use Sarvam
-  const { isClonedVoiceId: isSarvamClone } = require('./voice/sarvam');
-  if (isSarvamClone(voiceId)) return getVoiceProvider('sarvam');
-  
-  // If voice ID is Cartesia UUID format, use Cartesia
   const { isCartesiaVoiceId } = require('./voice/cartesia');
-  if (isCartesiaVoiceId(voiceId)) return getVoiceProvider('cartesia');
-  
-  // Auto-detect based on available API keys
   const cfg = require('../config/env');
+
+  // Sarvam voice clones (svc-*) only exist on Sarvam
+  if (isClonedVoiceId(voiceId)) return getVoiceProvider('sarvam');
+
+  // Cartesia UUID voices always use Cartesia
+  if (isCartesiaVoiceId(voiceId)) return getVoiceProvider('cartesia');
+
+  // Honor explicit declared provider when provided (e.g. voice sample previews)
+  if (declaredProvider) return getVoiceProvider(declaredProvider);
+
+  // Default to Cartesia for human-like AI audio output
   if (cfg.providers.cartesia.apiKey) return getVoiceProvider('cartesia');
   if (cfg.providers.sarvam.apiKey) return getVoiceProvider('sarvam');
-  
+
   return getVoiceProvider(null);
+}
+
+/**
+ * Resolve TTS provider for live calling: Cartesia Sonic 3.6 speaks every live
+ * turn like a human (unless the employee explicitly uses a Sarvam svc-* clone
+ * or Cartesia is unconfigured). Ensures non-UUID legacy voices map safely to a
+ * valid Cartesia Telugu/Indian voice.
+ */
+function resolveLiveCallVoice(employee = {}) {
+  const { isClonedVoiceId } = require('./voice/sarvam');
+  const { isCartesiaVoiceId } = require('./voice/cartesia');
+  const rawVoice = String(employee?.voice || '').trim();
+  const declared = String(employee?.voice_provider || '').toLowerCase();
+
+  if (isClonedVoiceId(rawVoice) || (process.env.ALLOW_SARVAM_TTS === 'true' && declared === 'sarvam')) {
+    return { provider: getVoiceProvider('sarvam'), voice: rawVoice || 'kavitha', fallback: getVoiceProvider('cartesia') };
+  }
+
+  if (config.providers.cartesia.apiKey) {
+    const cleanVoice = rawVoice.startsWith('cartesia:') ? rawVoice.slice(9) : rawVoice;
+    const isFemale = !/aditya|ashutosh|rahul|amit|dev|advait|anand|charan|pavan|vijay|rohan/i.test(cleanVoice || employee?.name || '');
+    const voice = isCartesiaVoiceId(cleanVoice)
+      ? cleanVoice
+      : CartesiaProvider.pickDefaultVoice(employee?.language_code || 'te-IN', isFemale ? 'female' : 'male');
+    return { provider: getVoiceProvider('cartesia'), voice, fallback: getVoiceProvider('sarvam') };
+  }
+
+  return { provider: getVoiceProvider('sarvam'), voice: rawVoice || 'kavitha', fallback: null };
 }
 
 async function generateLiveKitToken({ room, identity, name = null }) {
@@ -193,6 +225,7 @@ module.exports = {
   getTelephonyProvider,
   getVoiceProvider,
   resolveVoiceProvider,
+  resolveLiveCallVoice,
   getSTTProvider,
   DeepgramProvider,
   getAIProvider,
